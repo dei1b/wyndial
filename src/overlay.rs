@@ -41,8 +41,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HWND_TOPMOST, ICONINFO,
     IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SWP_HIDEWINDOW,
@@ -293,14 +293,22 @@ impl AppState {
         let w = (self.monitor_rect.right - self.monitor_rect.left).max(1);
         let h = (self.monitor_rect.bottom - self.monitor_rect.top).max(1);
 
-        // Select next window (index 1) on forward Alt+Tab, or last on Alt+Shift+Tab
+        // Select next window (index 1, skipping foreground window) on forward Alt+Tab,
+        // or last on Alt+Shift+Tab
+        let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
         let len = self.windows.len();
         self.selected_global = if len <= 1 {
             0
         } else if shift {
             len - 1
         } else {
-            1
+            self.windows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, w)| !w.group_members.is_empty() || w.hwnd != fg_hwnd)
+                .map(|(i, _)| i)
+                .unwrap_or(1)
         };
 
         let slot = self.selected_global % self.config.slots_per_wheel.max(4);

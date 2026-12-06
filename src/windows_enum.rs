@@ -585,7 +585,16 @@ fn detect_snap_groups(items: &[WindowItem], geoms: &[WindowGeom]) -> Vec<(usize,
 
     let mut out = Vec::new();
     for group in detected_groups {
-        let insert_idx = group.iter().map(|g| g.index).min().unwrap_or(0);
+        let min_idx = group.iter().map(|g| g.index).min().unwrap_or(0);
+        let max_idx = group.iter().map(|g| g.index).max().unwrap_or(0);
+        // If the foreground window (index 0) is part of this Snap Group, place the group
+        // entry after its members so index 0 stays the current window and index 1 stays
+        // the previous window for quick Alt+Tab back-and-forth switching.
+        let insert_idx = if min_idx == 0 {
+            (max_idx + 1).min(items.len())
+        } else {
+            min_idx
+        };
         let work = group[0].work_rect;
         let work_w = (work.right - work.left).max(1) as f32;
         let work_h = (work.bottom - work.top).max(1) as f32;
@@ -852,7 +861,8 @@ mod snap_group_tests {
         ];
         let groups = detect_snap_groups(&items, &geoms);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].0, 0);
+        // Placed after the active foreground group members so Alt+Tab (index 1) hits Terminal.
+        assert_eq!(groups[0].0, 2);
         let g = &groups[0].1;
         assert_eq!(g.app_name, "Snap Group (2)");
         assert_eq!(g.title, "Edge + Terminal");
