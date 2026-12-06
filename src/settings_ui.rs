@@ -1,5 +1,8 @@
 use crate::audio::play_preview_tick;
-use crate::config::{is_autostart_enabled, load_config, save_config, set_autostart, AppConfig};
+use crate::config::{
+    is_admin_autostart_enabled, is_autostart_enabled, load_config, save_config,
+    set_admin_autostart, set_autostart, AppConfig,
+};
 use crate::hook::{WM_RADIAL_OPEN_PREVIEW, WM_RADIAL_RELOAD_CONFIG};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -45,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WIN_W: f32 = 540.0;
-const WIN_H: f32 = 640.0;
+const WIN_H: f32 = 672.0;
 
 // Vertical layout geometry (DIPs)
 const HEADER_H: f32 = 58.0;
@@ -69,6 +72,7 @@ const Y_TOGGLE_MOUSE_AIM: f32 = 458.0;
 const Y_TOGGLE_SOUND: f32 = 490.0;
 const Y_SLIDER_VOLUME: f32 = 522.0;
 const Y_TOGGLE_AUTOSTART: f32 = 554.0;
+const Y_TOGGLE_ADMIN_AUTOSTART: f32 = 586.0;
 
 const SWATCHES: [([u8; 3], &str); 8] = [
     ([104, 162, 220], "GTA Blue"),
@@ -112,6 +116,7 @@ enum HitTarget {
     ToggleSound,
     SliderVolume,
     ToggleAutostart,
+    ToggleAdminAutostart,
     BtnReset,
     BtnPreview,
     BtnDone,
@@ -136,6 +141,7 @@ struct SettingsUi {
 
     config: AppConfig,
     autostart: bool,
+    start_admin: bool,
     hovered: HitTarget,
     dragging: Option<HitTarget>,
     pressed: HitTarget,
@@ -227,6 +233,7 @@ impl SettingsUi {
                 fmt_btn,
                 config: load_config(),
                 autostart: is_autostart_enabled(),
+                start_admin: is_admin_autostart_enabled(),
                 hovered: HitTarget::None,
                 dragging: None,
                 pressed: HitTarget::None,
@@ -353,6 +360,9 @@ impl SettingsUi {
         if pt_in(x, y, Self::toggle_rect(Y_TOGGLE_AUTOSTART)) {
             return HitTarget::ToggleAutostart;
         }
+        if pt_in(x, y, Self::toggle_rect(Y_TOGGLE_ADMIN_AUTOSTART)) {
+            return HitTarget::ToggleAdminAutostart;
+        }
         if pt_in(x, y, Self::btn_reset_rect()) {
             return HitTarget::BtnReset;
         }
@@ -459,7 +469,15 @@ impl SettingsUi {
             HitTarget::ToggleAutostart => {
                 let next = !self.autostart;
                 if set_autostart(next).is_ok() {
-                    self.autostart = next;
+                    self.autostart = is_autostart_enabled();
+                    self.start_admin = is_admin_autostart_enabled();
+                }
+            }
+            HitTarget::ToggleAdminAutostart => {
+                let next = !self.start_admin;
+                if set_admin_autostart(next).is_ok() {
+                    self.start_admin = is_admin_autostart_enabled();
+                    self.autostart = is_autostart_enabled();
                 }
             }
             HitTarget::BtnReset => {
@@ -1077,6 +1095,13 @@ impl SettingsUi {
                 "Start with Windows",
                 self.autostart,
                 HitTarget::ToggleAutostart,
+            );
+
+            draw_toggle(
+                Y_TOGGLE_ADMIN_AUTOSTART,
+                "Start with Admin Permission (No UAC)",
+                self.start_admin,
+                HitTarget::ToggleAdminAutostart,
             );
 
             // Footer buttons

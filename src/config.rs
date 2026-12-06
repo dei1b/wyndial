@@ -1,14 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
 use std::fs;
-use std::path::PathBuf;
-use windows::core::{PCWSTR, PWSTR};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
+};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_VALUE_NAME: &str = "RadialAltTab";
+const ADMIN_TASK_NAME: &str = "Wyndial";
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedApp {
@@ -205,7 +219,7 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn is_autostart_enabled() -> bool {
+pub fn is_run_key_autostart_enabled() -> bool {
     unsafe {
         let key_path = to_wide(RUN_KEY_PATH);
         let value_name = to_wide(APP_VALUE_NAME);
@@ -237,7 +251,122 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
+pub fn is_admin_autostart_enabled() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", ADMIN_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn is_autostart_enabled() -> bool {
+    is_run_key_autostart_enabled() || is_admin_autostart_enabled()
+}
+
+pub fn is_current_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn current_windows_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    if user.trim().is_empty() {
+        return None;
+    }
+    match std::env::var("USERDOMAIN") {
+        Ok(dom) if !dom.trim().is_empty() => Some(format!("{dom}\\{user}")),
+        _ => Some(user),
+    }
+}
+
+pub fn build_admin_task_xml(exe_path: &Path, user_id: Option<&str>) -> String {
+    let exe_esc = xml_escape(&exe_path.to_string_lossy());
+    let trigger_user = user_id
+        .map(|u| format!("\n      <UserId>{}</UserId>", xml_escape(u)))
+        .unwrap_or_default();
+    let principal_user = user_id
+        .map(|u| format!("\n      <UserId>{}</UserId>", xml_escape(u)))
+        .unwrap_or_default();
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Start Wyndial at Windows logon with administrator privileges.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>{trigger_user}
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">{principal_user}
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe_esc}</Command>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+fn set_run_key_autostart(enabled: bool) -> Result<(), String> {
     unsafe {
         let key_path = to_wide(RUN_KEY_PATH);
         let value_name = to_wide(APP_VALUE_NAME);
@@ -267,6 +396,123 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         result
+    }
+}
+
+pub fn apply_admin_autostart_elevated_sync(
+    enabled: bool,
+    exe_override: Option<&Path>,
+) -> Result<(), String> {
+    if enabled {
+        let exe = match exe_override {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe().map_err(|e| e.to_string())?,
+        };
+        let user_id = current_windows_user_id();
+        let xml = build_admin_task_xml(&exe, user_id.as_deref());
+        let tmp_xml = std::env::temp_dir().join(format!("wyndial-task-{}.xml", std::process::id()));
+        // Task Scheduler XML parser expects UTF-16 LE with BOM.
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&tmp_xml, &utf16_bytes)
+            .map_err(|e| format!("Failed writing task XML: {e}"))?;
+
+        let out = Command::new("schtasks.exe")
+            .args(["/Create", "/TN", ADMIN_TASK_NAME, "/XML"])
+            .arg(&tmp_xml)
+            .arg("/F")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("schtasks failed: {e}"));
+        let _ = fs::remove_file(&tmp_xml);
+        let out = out?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(format!(
+                "schtasks /Create failed: {} {}",
+                stdout.trim(),
+                stderr.trim()
+            ));
+        }
+        // Prevent duplicate non-admin launch from HKCU Run key.
+        let _ = set_run_key_autostart(false);
+        Ok(())
+    } else {
+        if !is_admin_autostart_enabled() {
+            return Ok(());
+        }
+        let out = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", ADMIN_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("schtasks failed: {e}"))?;
+        if !out.status.success() && is_admin_autostart_enabled() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("schtasks /Delete failed: {}", stderr.trim()));
+        }
+        Ok(())
+    }
+}
+
+pub fn set_admin_autostart(enabled: bool) -> Result<(), String> {
+    if is_current_process_elevated() {
+        return apply_admin_autostart_elevated_sync(enabled, None);
+    }
+    if !enabled && !is_admin_autostart_enabled() {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_w = to_wide(&exe.to_string_lossy());
+    let arg_str = if enabled {
+        "--set-admin-autostart on"
+    } else {
+        "--set-admin-autostart off"
+    };
+    let args_w = to_wide(arg_str);
+
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(args_w.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| format!("Elevation canceled or failed: {e}"))?;
+        if sei.hProcess.is_invalid() {
+            return Err("Elevated helper process handle unavailable".into());
+        }
+        let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+        let mut exit_code = 1u32;
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let _ = CloseHandle(sei.hProcess);
+        if exit_code == 0 {
+            Ok(())
+        } else {
+            Err(format!("Elevated helper exited with code {exit_code}"))
+        }
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if enabled {
+        if is_admin_autostart_enabled() {
+            return Ok(());
+        }
+        set_run_key_autostart(true)
+    } else {
+        let run_res = set_run_key_autostart(false);
+        if is_admin_autostart_enabled() {
+            set_admin_autostart(false)?;
+        }
+        run_res
     }
 }
 
@@ -442,5 +688,19 @@ mod persistence_regressions {
         assert_eq!(cfg.pinned.len(), 1);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn admin_task_xml_escapes_and_sets_highest_run_level() {
+        let xml = build_admin_task_xml(
+            Path::new(r"C:\Apps\Tom & Jerry\Wyndial.exe"),
+            Some(r"PC\Dave"),
+        );
+        assert!(xml.contains("encoding=\"UTF-16\""));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<UserId>PC\\Dave</UserId>"));
+        assert!(xml.contains("<Command>C:\\Apps\\Tom &amp; Jerry\\Wyndial.exe</Command>"));
     }
 }

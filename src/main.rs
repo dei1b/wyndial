@@ -20,9 +20,21 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 fn main() {
-    let preview = std::env::args().any(|a| a == "--preview");
-    let open_settings = std::env::args().any(|a| a == "--settings");
-    let settings_only = std::env::args().any(|a| a == "--settings-only");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(idx) = args.iter().position(|a| a == "--set-admin-autostart") {
+        let enable = args
+            .get(idx + 1)
+            .map(|v| v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if config::apply_admin_autostart_elevated_sync(enable, None).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let preview = args.iter().any(|a| a == "--preview");
+    let open_settings = args.iter().any(|a| a == "--settings");
+    let settings_only = args.iter().any(|a| a == "--settings-only");
 
     unsafe {
         // Ensure crisp rendering on high-DPI / multi-monitor setups

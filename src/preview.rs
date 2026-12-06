@@ -91,6 +91,29 @@ impl PreviewCache {
             .or_insert_with(|| capture_window_preview(hwnd))
     }
 
+    pub fn get_or_capture_group(
+        &mut self,
+        group_key: isize,
+        group_aspect: f32,
+        members: &[(isize, [f32; 4])],
+    ) -> &CachedPreview {
+        if !self.entries.contains_key(&group_key) {
+            let mut captured: Vec<(Option<PreviewImage>, [f32; 4])> =
+                Vec::with_capacity(members.len());
+            for &(hwnd, rel_rect) in members {
+                let img = self.get_or_capture(hwnd).image.clone();
+                captured.push((img, rel_rect));
+            }
+            let refs: Vec<(Option<&PreviewImage>, [f32; 4])> = captured
+                .iter()
+                .map(|(img, r)| (img.as_ref(), *r))
+                .collect();
+            let composite = compose_group_preview(group_aspect, &refs);
+            self.entries.insert(group_key, composite);
+        }
+        &self.entries[&group_key]
+    }
+
     pub fn invalidate(&mut self, hwnd: isize) {
         self.entries.remove(&hwnd);
     }
@@ -105,6 +128,101 @@ impl Default for PreviewCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Composes multiple snapped window previews into a single monitor-proportioned thumbnail
+/// showing each window at its exact relative position and size.
+pub fn compose_group_preview(
+    group_aspect: f32,
+    members: &[(Option<&PreviewImage>, [f32; 4])],
+) -> CachedPreview {
+    if members.is_empty() {
+        return CachedPreview::unavailable();
+    }
+    let aspect = group_aspect.clamp(1.15, 2.35);
+    let canvas_w = MAX_PREVIEW_WIDTH;
+    let canvas_h = ((canvas_w as f32 / aspect).round() as u32).clamp(240, MAX_PREVIEW_HEIGHT);
+    let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
+
+    // Subtle dark glass desktop backing (#111116 premultiplied BGRA)
+    for px in canvas.chunks_exact_mut(4) {
+        px[0] = 22;
+        px[1] = 17;
+        px[2] = 17;
+        px[3] = 255;
+    }
+
+    let cw = canvas_w as f32;
+    let ch = canvas_h as f32;
+    let pad = 3i32;
+
+    // Draw bottom-to-top in Z-order so top-most grouped windows sit cleanly on top
+    for (img_opt, rel) in members.iter().rev() {
+        let x0 = ((rel[0].clamp(0.0, 1.0) * cw).round() as i32 + pad).clamp(0, canvas_w as i32 - 2);
+        let y0 = ((rel[1].clamp(0.0, 1.0) * ch).round() as i32 + pad).clamp(0, canvas_h as i32 - 2);
+        let x1 = ((rel[2].clamp(0.0, 1.0) * cw).round() as i32 - pad).clamp(x0 + 2, canvas_w as i32);
+        let y1 = ((rel[3].clamp(0.0, 1.0) * ch).round() as i32 - pad).clamp(y0 + 2, canvas_h as i32);
+        let tw = (x1 - x0) as u32;
+        let th = (y1 - y0) as u32;
+
+        if let Some(img) = img_opt {
+            if img.width > 0 && img.height > 0 {
+                for dy in 0..th {
+                    let sy = ((dy as u64 * img.height as u64) / th as u64)
+                        .min(img.height as u64 - 1) as usize;
+                    let dst_row = ((y0 as u32 + dy) * canvas_w) as usize;
+                    let src_row = sy * img.width as usize;
+                    for dx in 0..tw {
+                        let sx = ((dx as u64 * img.width as u64) / tw as u64)
+                            .min(img.width as u64 - 1) as usize;
+                        let s_idx = (src_row + sx) * 4;
+                        let d_idx = (dst_row + x0 as usize + dx as usize) * 4;
+                        canvas[d_idx] = img.bgra_premul[s_idx];
+                        canvas[d_idx + 1] = img.bgra_premul[s_idx + 1];
+                        canvas[d_idx + 2] = img.bgra_premul[s_idx + 2];
+                        canvas[d_idx + 3] = 255;
+                    }
+                }
+            }
+        } else {
+            for dy in 0..th {
+                let dst_row = ((y0 as u32 + dy) * canvas_w) as usize;
+                for dx in 0..tw {
+                    let d_idx = (dst_row + x0 as usize + dx as usize) * 4;
+                    canvas[d_idx] = 34;
+                    canvas[d_idx + 1] = 28;
+                    canvas[d_idx + 2] = 28;
+                    canvas[d_idx + 3] = 255;
+                }
+            }
+        }
+
+        // Crisp 1px border around each window tile so adjacent panes read clearly
+        for dx in 0..tw {
+            for by in [y0 as u32, (y1 - 1) as u32] {
+                let idx = ((by * canvas_w + x0 as u32 + dx) * 4) as usize;
+                canvas[idx] = 78;
+                canvas[idx + 1] = 74;
+                canvas[idx + 2] = 72;
+                canvas[idx + 3] = 255;
+            }
+        }
+        for dy in 0..th {
+            for bx in [x0 as u32, (x1 - 1) as u32] {
+                let idx = (((y0 as u32 + dy) * canvas_w + bx) * 4) as usize;
+                canvas[idx] = 78;
+                canvas[idx + 1] = 74;
+                canvas[idx + 2] = 72;
+                canvas[idx + 3] = 255;
+            }
+        }
+    }
+
+    CachedPreview::ready(PreviewImage {
+        width: canvas_w,
+        height: canvas_h,
+        bgra_premul: canvas,
+    })
 }
 
 /// Captures a live BGRA premultiplied thumbnail for a top-level window.
@@ -548,5 +666,34 @@ mod tests {
         assert_eq!(res.status, PreviewStatus::Unavailable);
         assert!(res.image.is_none());
         cache.clear();
+    }
+
+    #[test]
+    fn compose_group_preview_places_tiles_in_relative_positions() {
+        let left_img = PreviewImage {
+            width: 2,
+            height: 2,
+            bgra_premul: vec![10, 20, 200, 255].repeat(4),
+        };
+        let right_img = PreviewImage {
+            width: 2,
+            height: 2,
+            bgra_premul: vec![200, 30, 10, 255].repeat(4),
+        };
+        let res = compose_group_preview(
+            16.0 / 9.0,
+            &[
+                (Some(&left_img), [0.0, 0.0, 0.5, 1.0]),
+                (Some(&right_img), [0.5, 0.0, 1.0, 1.0]),
+            ],
+        );
+        assert_eq!(res.status, PreviewStatus::Ready);
+        let img = res.image.unwrap();
+        assert_eq!(img.width, MAX_PREVIEW_WIDTH);
+        let mid_y = img.height / 2;
+        let left_px = ((mid_y * img.width + img.width / 4) * 4) as usize;
+        let right_px = ((mid_y * img.width + (img.width * 3) / 4) * 4) as usize;
+        assert_eq!(&img.bgra_premul[left_px..left_px + 4], &[10, 20, 200, 255]);
+        assert_eq!(&img.bgra_premul[right_px..right_px + 4], &[200, 30, 10, 255]);
     }
 }

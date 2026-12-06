@@ -5,8 +5,13 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, TRUE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -18,12 +23,20 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetLastActivePopup, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, GA_ROOTOWNER,
-    GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    GetForegroundWindow, GetLastActivePopup, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
+    GA_ROOTOWNER, GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
+
+#[derive(Debug, Clone)]
+pub struct GroupMember {
+    pub hwnd: isize,
+    pub icon_key: String,
+    /// Relative bounds `[left, top, right, bottom]` in `0.0..=1.0` inside monitor work area.
+    pub rel_rect: [f32; 4],
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowItem {
@@ -34,6 +47,8 @@ pub struct WindowItem {
     pub aumid: Option<String>,
     pub icon_key: String,
     pub is_minimized: bool,
+    pub group_members: Vec<GroupMember>,
+    pub group_aspect: f32,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -448,9 +463,210 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         aumid,
         icon_key,
         is_minimized: IsIconic(hwnd).as_bool(),
+        group_members: Vec::new(),
+        group_aspect: 16.0 / 9.0,
     });
 
     TRUE
+}
+
+#[derive(Clone, Copy)]
+struct WindowGeom {
+    index: usize,
+    monitor: isize,
+    work_rect: RECT,
+    ext_rect: RECT,
+}
+
+fn rect_area(r: RECT) -> f32 {
+    let w = (r.right - r.left).max(0) as f32;
+    let h = (r.bottom - r.top).max(0) as f32;
+    w * h
+}
+
+fn rect_intersection_area(a: RECT, b: RECT) -> f32 {
+    let l = a.left.max(b.left);
+    let t = a.top.max(b.top);
+    let r = a.right.min(b.right);
+    let bot = a.bottom.min(b.bottom);
+    let w = (r - l).max(0) as f32;
+    let h = (bot - t).max(0) as f32;
+    w * h
+}
+
+fn is_valid_snap_group(group: &[WindowGeom]) -> bool {
+    if group.len() < 2 {
+        return false;
+    }
+    let work = group[0].work_rect;
+    let work_w = (work.right - work.left) as f32;
+    let work_h = (work.bottom - work.top) as f32;
+    let work_area = work_w * work_h;
+    if work_w <= 1.0 || work_h <= 1.0 || work_area <= 1.0 {
+        return false;
+    }
+
+    let mut sum_area = 0.0f32;
+    let mut min_l = i32::MAX;
+    let mut min_t = i32::MAX;
+    let mut max_r = i32::MIN;
+    let mut max_b = i32::MIN;
+
+    for g in group {
+        sum_area += rect_area(g.ext_rect);
+        min_l = min_l.min(g.ext_rect.left);
+        min_t = min_t.min(g.ext_rect.top);
+        max_r = max_r.max(g.ext_rect.right);
+        max_b = max_b.max(g.ext_rect.bottom);
+    }
+
+    let span_w = (max_r - min_l) as f32;
+    let span_h = (max_b - min_t) as f32;
+    sum_area >= work_area * 0.55 && (span_w >= work_w * 0.70 || span_h >= work_h * 0.70)
+}
+
+fn detect_snap_groups(items: &[WindowItem], geoms: &[WindowGeom]) -> Vec<(usize, WindowItem)> {
+    let mut by_mon: HashMap<isize, Vec<WindowGeom>> = HashMap::new();
+    for g in geoms {
+        if items.get(g.index).map(|w| w.is_minimized).unwrap_or(true) {
+            continue;
+        }
+        by_mon.entry(g.monitor).or_default().push(*g);
+    }
+
+    let mut detected_groups: Vec<Vec<WindowGeom>> = Vec::new();
+
+    for (_mon, list) in by_mon {
+        let mut current: Vec<WindowGeom> = Vec::new();
+        for g in list {
+            let work = g.work_rect;
+            let work_w = (work.right - work.left).max(1) as f32;
+            let work_h = (work.bottom - work.top).max(1) as f32;
+            let gw = (g.ext_rect.right - g.ext_rect.left) as f32;
+            let gh = (g.ext_rect.bottom - g.ext_rect.top) as f32;
+            let g_area = rect_area(g.ext_rect);
+            if g_area <= 1.0 {
+                continue;
+            }
+
+            // Fullscreen or maximized window breaks the current Z-order tile group.
+            if gw >= work_w * 0.95 && gh >= work_h * 0.95 {
+                if is_valid_snap_group(&current) {
+                    detected_groups.push(current);
+                }
+                current = Vec::new();
+                continue;
+            }
+
+            // Require window to sit predominantly inside this monitor's work area.
+            let inside = rect_intersection_area(g.ext_rect, work);
+            if inside < g_area * 0.70 {
+                continue;
+            }
+
+            let overlaps_current = current.iter().any(|existing| {
+                let min_area = rect_area(existing.ext_rect).min(g_area).max(1.0);
+                rect_intersection_area(existing.ext_rect, g.ext_rect) > min_area * 0.12
+            });
+
+            if overlaps_current {
+                if is_valid_snap_group(&current) {
+                    detected_groups.push(current);
+                }
+                current = vec![g];
+            } else {
+                current.push(g);
+            }
+        }
+        if is_valid_snap_group(&current) {
+            detected_groups.push(current);
+        }
+    }
+
+    let mut out = Vec::new();
+    for group in detected_groups {
+        let insert_idx = group.iter().map(|g| g.index).min().unwrap_or(0);
+        let work = group[0].work_rect;
+        let work_w = (work.right - work.left).max(1) as f32;
+        let work_h = (work.bottom - work.top).max(1) as f32;
+
+        let mut members = Vec::with_capacity(group.len());
+        let mut names = Vec::with_capacity(group.len());
+        for g in &group {
+            let win = &items[g.index];
+            let l = ((g.ext_rect.left - work.left) as f32 / work_w).clamp(0.0, 1.0);
+            let t = ((g.ext_rect.top - work.top) as f32 / work_h).clamp(0.0, 1.0);
+            let r = ((g.ext_rect.right - work.left) as f32 / work_w).clamp(0.0, 1.0);
+            let b = ((g.ext_rect.bottom - work.top) as f32 / work_h).clamp(0.0, 1.0);
+            if r > l && b > t {
+                members.push(GroupMember {
+                    hwnd: win.hwnd,
+                    icon_key: win.icon_key.clone(),
+                    rel_rect: [l, t, r, b],
+                });
+                names.push(win.app_name.clone());
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let summary_title = if names.len() <= 3 {
+            names.join(" + ")
+        } else {
+            format!("{} + {} + {} more", names[0], names[1], names.len() - 2)
+        };
+        let primary = &items[group[0].index];
+        let item = WindowItem {
+            hwnd: primary.hwnd,
+            title: summary_title,
+            app_name: format!("Snap Group ({})", members.len()),
+            exe_path: String::new(),
+            aumid: None,
+            icon_key: primary.icon_key.clone(),
+            is_minimized: false,
+            group_members: members,
+            group_aspect: (work_w / work_h).clamp(1.15, 2.35),
+        };
+        out.push((insert_idx, item));
+    }
+
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+fn query_window_geom(index: usize, hwnd_raw: isize) -> Option<WindowGeom> {
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut ext_rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ext_rect as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(hwnd, &mut ext_rect).is_err()
+        {
+            return None;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        Some(WindowGeom {
+            index,
+            monitor: hmon.0 as isize,
+            work_rect: mi.rcWork,
+            ext_rect,
+        })
+    }
 }
 
 pub fn enumerate_windows(own_hwnd: HWND) -> Vec<WindowItem> {
@@ -463,7 +679,23 @@ pub fn enumerate_windows(own_hwnd: HWND) -> Vec<WindowItem> {
             Some(enum_windows_proc),
             LPARAM(&mut ctx as *mut EnumContext as isize),
         );
+        let geoms: Vec<WindowGeom> = ctx
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.is_minimized)
+            .filter_map(|(i, w)| query_window_geom(i, w.hwnd))
+            .collect();
+        for (insert_idx, group_item) in detect_snap_groups(&ctx.items, &geoms) {
+            ctx.items.insert(insert_idx, group_item);
+        }
         ctx.items
+    }
+}
+
+pub fn activate_window_group(members: &[GroupMember]) {
+    for member in members.iter().rev() {
+        activate_window(member.hwnd);
     }
 }
 
@@ -589,5 +821,60 @@ mod latency_diagnostics {
             }
         }
         unsafe { CoUninitialize(); }
+    }
+}
+
+#[cfg(test)]
+mod snap_group_tests {
+    use super::*;
+
+    fn fake_item(hwnd: isize, app: &str) -> WindowItem {
+        WindowItem {
+            hwnd,
+            title: app.to_string(),
+            app_name: app.to_string(),
+            exe_path: String::new(),
+            aumid: None,
+            icon_key: format!("key:{hwnd}"),
+            is_minimized: false,
+            group_members: Vec::new(),
+            group_aspect: 16.0 / 9.0,
+        }
+    }
+
+    #[test]
+    fn detects_two_pane_snap_group_with_relative_positions() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let items = vec![fake_item(1, "Edge"), fake_item(2, "Terminal")];
+        let geoms = vec![
+            WindowGeom { index: 0, monitor: 1, work_rect: work, ext_rect: RECT { left: 0, top: 0, right: 960, bottom: 1040 } },
+            WindowGeom { index: 1, monitor: 1, work_rect: work, ext_rect: RECT { left: 960, top: 0, right: 1920, bottom: 1040 } },
+        ];
+        let groups = detect_snap_groups(&items, &geoms);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, 0);
+        let g = &groups[0].1;
+        assert_eq!(g.app_name, "Snap Group (2)");
+        assert_eq!(g.title, "Edge + Terminal");
+        assert_eq!(g.group_members.len(), 2);
+        assert!((g.group_members[0].rel_rect[2] - 0.5).abs() < 0.01);
+        assert!((g.group_members[1].rel_rect[0] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn rejects_small_floating_windows_and_overlapping_pairs() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let items = vec![fake_item(1, "A"), fake_item(2, "B")];
+        let small = vec![
+            WindowGeom { index: 0, monitor: 1, work_rect: work, ext_rect: RECT { left: 100, top: 100, right: 400, bottom: 300 } },
+            WindowGeom { index: 1, monitor: 1, work_rect: work, ext_rect: RECT { left: 450, top: 100, right: 750, bottom: 300 } },
+        ];
+        assert!(detect_snap_groups(&items, &small).is_empty());
+
+        let overlapping = vec![
+            WindowGeom { index: 0, monitor: 1, work_rect: work, ext_rect: RECT { left: 0, top: 0, right: 1200, bottom: 1040 } },
+            WindowGeom { index: 1, monitor: 1, work_rect: work, ext_rect: RECT { left: 720, top: 0, right: 1920, bottom: 1040 } },
+        ];
+        assert!(detect_snap_groups(&items, &overlapping).is_empty());
     }
 }

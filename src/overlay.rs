@@ -1,6 +1,7 @@
 use crate::audio::{SoundBank, SoundKind};
 use crate::config::{
-    config_dir, is_autostart_enabled, load_config, save_config, set_autostart, AppConfig, PinnedApp,
+    config_dir, is_admin_autostart_enabled, is_autostart_enabled, load_config, save_config,
+    set_autostart, AppConfig, PinnedApp,
 };
 use crate::hook::{
     clear_wheel_if_session, current_session_id, is_alt_triggered, is_trigger_modifier_held,
@@ -14,7 +15,8 @@ use crate::preview::{PreviewCache, PreviewStatus};
 use crate::renderer::{shortest_angle_diff, RenderState, SlotRenderItem, WheelMode, WheelRenderer};
 use crate::settings_ui;
 use crate::windows_enum::{
-    activate_or_launch_pinned, activate_window, close_window, enumerate_windows, WindowItem,
+    activate_or_launch_pinned, activate_window, activate_window_group, close_window,
+    enumerate_windows, WindowItem,
 };
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -348,6 +350,9 @@ impl AppState {
 
     fn preload_current_icons(&mut self) {
         for win in &self.windows {
+            if !win.group_members.is_empty() {
+                continue;
+            }
             self.icon_cache.request(&win.icon_key, win.hwnd, &win.exe_path, win.aumid.as_deref());
         }
         for pin in &self.config.pinned {
@@ -373,6 +378,48 @@ impl AppState {
             self.active_preview_title.clear();
             self.renderer.clear_preview_bitmap();
             return;
+        }
+
+        if self.mode == WheelMode::Apps {
+            if let Some(win) = self.windows.get(self.selected_global) {
+                if !win.group_members.is_empty() {
+                    let mut hash: u64 = 0xcbf29ce484222325;
+                    let members: Vec<(isize, [f32; 4])> = win
+                        .group_members
+                        .iter()
+                        .map(|m| {
+                            hash ^= m.hwnd as u64;
+                            hash = hash.wrapping_mul(0x100000001b3);
+                            (m.hwnd, m.rel_rect)
+                        })
+                        .collect();
+                    let group_key = -((hash & 0x3FFF_FFFF_FFFF_FFFF) as isize).max(1);
+                    let group_aspect = win.group_aspect;
+                    let title = win.title.clone();
+
+                    self.active_preview_hwnd = group_key;
+                    self.active_preview_title = title;
+                    let cached =
+                        self.preview_cache
+                            .get_or_capture_group(group_key, group_aspect, &members);
+                    self.active_preview_status = cached.status;
+                    if cached.status == PreviewStatus::Ready {
+                        if let Some(ref img) = cached.image {
+                            self.active_preview_aspect = img.aspect_ratio();
+                            self.renderer.set_preview_bitmap(
+                                group_key,
+                                img.width,
+                                img.height,
+                                &img.bgra_premul,
+                            );
+                            return;
+                        }
+                    }
+                    self.active_preview_aspect = group_aspect;
+                    self.renderer.clear_preview_bitmap();
+                    return;
+                }
+            }
         }
 
         let target: Option<(isize, String)> = match self.mode {
@@ -531,7 +578,11 @@ impl AppState {
         match mode {
             WheelMode::Apps => {
                 if let Some(win) = windows_snapshot.get(sel) {
-                    activate_window(win.hwnd);
+                    if !win.group_members.is_empty() {
+                        activate_window_group(&win.group_members);
+                    } else {
+                        activate_window(win.hwnd);
+                    }
                 }
             }
             WheelMode::Pinned => {
@@ -548,6 +599,10 @@ impl AppState {
                 let Some(win) = self.windows.get(self.selected_global).cloned() else {
                     return;
                 };
+                if !win.group_members.is_empty() {
+                    self.show_toast("Select an app to pin");
+                    return;
+                }
                 if win.exe_path.is_empty() && win.aumid.is_none() {
                     return;
                 }
@@ -590,9 +645,21 @@ impl AppState {
             return;
         }
         if let Some(win) = self.windows.get(self.selected_global).cloned() {
-            close_window(win.hwnd);
-            self.preview_cache.invalidate(win.hwnd);
-            self.windows.remove(self.selected_global);
+            if !win.group_members.is_empty() {
+                for m in &win.group_members {
+                    close_window(m.hwnd);
+                    self.preview_cache.invalidate(m.hwnd);
+                }
+                let closed_hwnds: Vec<isize> = win.group_members.iter().map(|m| m.hwnd).collect();
+                self.windows
+                    .retain(|w| !w.group_members.is_empty() && w.hwnd != win.hwnd || (w.group_members.is_empty() && !closed_hwnds.contains(&w.hwnd)));
+                self.show_toast("Closed snap group");
+            } else {
+                close_window(win.hwnd);
+                self.preview_cache.invalidate(win.hwnd);
+                self.windows.remove(self.selected_global);
+                self.show_toast("Closed window");
+            }
             if self.windows.is_empty() {
                 self.hide_wheel();
                 return;
@@ -601,7 +668,6 @@ impl AppState {
                 self.selected_global = self.windows.len() - 1;
             }
             self.refresh_selected_preview();
-            self.show_toast("Closed window");
             self.needs_redraw = true;
         }
     }
@@ -861,10 +927,17 @@ impl AppState {
             WheelMode::Apps => {
                 for i in 0..num_slots {
                     if let Some(win) = self.windows.get(page_start + i) {
+                        let group_icon_keys: Vec<String> = win
+                            .group_members
+                            .iter()
+                            .take(4)
+                            .map(|m| m.icon_key.clone())
+                            .collect();
                         slots[i] = Some(SlotRenderItem {
                             title: win.title.clone(),
                             app_name: win.app_name.clone(),
                             icon_key: win.icon_key.clone(),
+                            group_icon_keys,
                             global_index: page_start + i + 1,
                             is_minimized: win.is_minimized,
                             is_running: true,
@@ -883,6 +956,7 @@ impl AppState {
                             title,
                             app_name: pin.name.clone(),
                             icon_key: pinned_icon_key(pin),
+                            group_icon_keys: Vec::new(),
                             global_index: page_start + i + 1,
                             is_minimized: running_win.map(|w| w.is_minimized).unwrap_or(false),
                             is_running: running_win.is_some(),
@@ -1001,7 +1075,12 @@ impl AppState {
             } else {
                 MF_STRING | MF_UNCHECKED
             };
-            let _ = AppendMenuW(hmenu, autostart_flags, MENU_AUTOSTART, w!("Start with Windows"));
+            let autostart_label = if is_admin_autostart_enabled() {
+                w!("Start with Windows (Admin)")
+            } else {
+                w!("Start with Windows")
+            };
+            let _ = AppendMenuW(hmenu, autostart_flags, MENU_AUTOSTART, autostart_label);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, MENU_EXIT, w!("Exit Wyndial"));
 

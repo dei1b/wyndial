@@ -65,6 +65,7 @@ pub struct SlotRenderItem {
     pub title: String,
     pub app_name: String,
     pub icon_key: String,
+    pub group_icon_keys: Vec<String>,
     pub global_index: usize,
     pub is_minimized: bool,
     pub is_running: bool,
@@ -1388,7 +1389,41 @@ impl WheelRenderer {
                         }
                     }
 
-                    if let Some(bmp) = self.bitmap_cache.get(&item.icon_key) {
+                    if item.group_icon_keys.len() >= 2 {
+                        let count = item.group_icon_keys.len().min(4);
+                        let box_r = D2D1_ROUNDED_RECT {
+                            rect: rect(ix - half - 2.0, icon_y - half - 2.0, ix + half + 2.0, icon_y + half + 2.0),
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        };
+                        rt.FillRoundedRectangle(&box_r, &brushes.badge_bg);
+                        rt.DrawRoundedRectangle(&box_r, &brushes.keycap_border, 1.0, None);
+
+                        let pad = 3.0;
+                        let mini = if count == 2 { (half * 2.0 - pad * 3.0) * 0.54 } else { (half * 2.0 - pad * 3.0) * 0.5 };
+                        for (gi, gkey) in item.group_icon_keys.iter().take(4).enumerate() {
+                            let (mx, my) = if count == 2 {
+                                let ox = if gi == 0 { -(mini * 0.55) } else { mini * 0.55 };
+                                (ix + ox, icon_y)
+                            } else {
+                                let col = (gi % 2) as f32;
+                                let row = (gi / 2) as f32;
+                                let ox = (col - 0.5) * (mini + 2.5);
+                                let oy = (row - 0.5) * (mini + 2.5);
+                                (ix + ox, icon_y + oy)
+                            };
+                            let mh = mini * 0.5;
+                            if let Some(bmp) = self.bitmap_cache.get(gkey) {
+                                rt.DrawBitmap(
+                                    bmp,
+                                    Some(&rect(mx - mh, my - mh, mx + mh, my + mh)),
+                                    alpha_open,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            }
+                        }
+                    } else if let Some(bmp) = self.bitmap_cache.get(&item.icon_key) {
                         let opacity = if item.is_minimized && !is_sel {
                             0.72 * alpha_open
                         } else if !item.is_running && !is_sel {

@@ -213,6 +213,25 @@ fn reg_set_dword(hkey: HKEY, name: &str, val: u32) -> Result<(), String> {
     }
 }
 
+fn has_admin_autostart_task() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", APP_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn remove_admin_autostart_task() {
+    if !has_admin_autostart_task() {
+        return;
+    }
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", APP_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
 fn set_autostart(exe_path: Option<&Path>) {
     unsafe {
         let key_w = to_wide_null(RUN_KEY);
@@ -228,8 +247,12 @@ fn set_autostart(exe_path: Option<&Path>) {
         .is_ok()
         {
             if let Some(exe) = exe_path {
-                let cmd = format!("\"{}\"", exe.to_string_lossy());
-                let _ = reg_set_sz(hkey, APP_ID, &cmd);
+                if has_admin_autostart_task() {
+                    let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+                } else {
+                    let cmd = format!("\"{}\"", exe.to_string_lossy());
+                    let _ = reg_set_sz(hkey, APP_ID, &cmd);
+                }
             } else {
                 let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
             }
@@ -379,6 +402,7 @@ fn perform_uninstall() -> Result<(), String> {
     let _ = fs::remove_file(start_menu_shortcut_path());
     let _ = fs::remove_file(desktop_shortcut_path());
     set_autostart(None);
+    remove_admin_autostart_task();
 
     unsafe {
         let key_w = to_wide_null(UNINSTALL_KEY);
